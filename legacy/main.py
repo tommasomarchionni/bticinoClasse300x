@@ -15,6 +15,7 @@ import zipfile
 import tempfile
 import subprocess
 import gzip
+import hashlib
 import pyminizip
 import wget
 import re
@@ -93,6 +94,7 @@ class PrepareFirmware():
         self.url = None
         self.model = None
         self.mnt_loc = '/media/mounted'
+        self.ssh_key_installed = False
 
     def main(self):
         """Main function."""
@@ -252,7 +254,13 @@ class PrepareFirmware():
                 # move inside folder custom_firmware
                 orig = f'{cwd}/{self.fileout}'
                 dest = f'custom_firmware/{self.fileout}'
-                subprocess.run(['sudo', 'mv', orig, dest], check=False)
+                result = subprocess.run(['sudo', 'mv', orig, dest], check=False)
+                if result.returncode != 0 or not os.path.isfile(dest):
+                    raise RuntimeError(
+                        f'Failed to move the built firmware from {orig} '
+                        f'to {dest}: nothing was produced in '
+                        'custom_firmware/.')
+                print(f'Firmware ready: {dest} ✅', flush=True)
                 break
             time.sleep(1)
         self.logger.info('End PrepareFirmware using version %s', __version__)
@@ -297,7 +305,8 @@ class PrepareFirmware():
         self.set_ssh_key()
         self.logger.info('Set SSH key')
         self.setup_ssh_key_rights()
-        self.enable_dropbear()
+        self.harden_dropbear_login()
+        self.enable_dropbear(cwd)
         self.logger.info('Enabled dropbear')
         self.save_version(cwd, __version__)
         if self.install_mqtt == 'y':
@@ -551,26 +560,80 @@ class PrepareFirmware():
         print('created ✅')
 
     def get_ssh_key(self, cwd):
-        """Get SSH key."""
+        """Get SSH key.
+
+        'n' (use your own key) requires a real bticinokey.pub in the
+        repository root. The previous version copied with check=False and
+        kept going even when the source file was missing or stale, so a
+        build could silently ship with no key, or with a leftover key from
+        an earlier run, while still printing a success line.
+        """
         print('Getting SSH key... ', end='', flush=True)
+        pub_src = f'{cwd}/bticinokey.pub'
+        if not os.path.isfile(pub_src) or os.path.getsize(pub_src) == 0:
+            raise RuntimeError(
+                f'Missing or empty public key at {pub_src}: refusing to '
+                'build a firmware with no real SSH key. Put your own '
+                'bticinokey.pub in the repository root first.')
         fles = ['bticinokey.pub', 'bticinokey']
         for f in fles:
-            subprocess.run(['sudo', 'cp', f'{cwd}/{f}',
+            src = f'{cwd}/{f}'
+            if not os.path.isfile(src):
+                # bticinokey (private key) is optional: the key pair may
+                # live only on the client that will connect.
+                continue
+            result = subprocess.run(['sudo', 'cp', src,
                             f'{self.workingdir}/{f}'], check=False)
+            if result.returncode != 0:
+                raise RuntimeError(f'Failed to copy {src} into the build '
+                                    f'folder (exit {result.returncode}).')
         print('files moved ✅')
 
+    def _sha256_file(self, path):
+        """Return the SHA-256 digest of a file, or None if it is missing."""
+        if not os.path.isfile(path):
+            return None
+        digest = hashlib.sha256()
+        with open(path, 'rb') as handle:
+            for chunk in iter(lambda: handle.read(65536), b''):
+                digest.update(chunk)
+        return digest.hexdigest()
+
     def set_ssh_key(self):
-        """Set SSH key."""
+        """Set SSH key.
+
+        Every build installs a key (ssh_creation is always 'y' or 'n', it
+        is never skipped), so this is the single point that decides whether
+        the device will actually accept the key you think you gave it.
+        Every copy used to run with check=False: a failed mount, a wrong
+        mnt_loc or a permission error would still print 'set done ✅' with
+        no real authorized_keys on the device. Now each step is verified
+        against the source key's hash, and the method raises instead of
+        lying about success.
+        """
         print('Setting SSH key... ', end='', flush=True)
-        # sudo cp /tmp/bticinokey.pub to
-        # /media/mounted/etc/dropbear/authorized_keys
-        subprocess.run(['sudo', 'cp', f'{self.workingdir}/bticinokey.pub',
-                        f'{self.mnt_loc}/etc/dropbear/authorized_keys'], check=False)
-        # Add public file to .ssh/authorized_keys
+        pub_key = f'{self.workingdir}/bticinokey.pub'
+        source_hash = self._sha256_file(pub_key)
+        if source_hash is None:
+            raise RuntimeError(f'{pub_key} is missing: cannot install the '
+                                'SSH key.')
+        targets = [
+            f'{self.mnt_loc}/etc/dropbear/authorized_keys',
+            f'{self.mnt_loc}/home/root/.ssh/authorized_keys',
+        ]
         subprocess.run(['sudo', 'mkdir', '-p',
                         f'{self.mnt_loc}/home/root/.ssh'], check=False)
-        subprocess.run(['sudo', 'cp', f'{self.workingdir}/bticinokey.pub',
-                        f'{self.mnt_loc}/home/root/.ssh/authorized_keys'], check=False)
+        subprocess.run(['sudo', 'chmod', '700',
+                        f'{self.mnt_loc}/home/root/.ssh'], check=False)
+        for target in targets:
+            subprocess.run(['sudo', 'cp', pub_key, target], check=False)
+            if self._sha256_file(target) != source_hash:
+                raise RuntimeError(
+                    f'SSH key install verification failed for {target}: '
+                    'the file on the mounted firmware does not match '
+                    'bticinokey.pub. The firmware would ship without '
+                    'working key-based SSH access.')
+        self.ssh_key_installed = True
         print('set done ✅')
 
     def is_valid_ip(self, ip):
@@ -899,25 +962,142 @@ class PrepareFirmware():
             os.chdir(original_dir)
 
     def setup_ssh_key_rights(self):
-        """Setup SSH key rights."""
+        """Setup SSH key rights. Raises if a chmod fails: dropbear and
+        OpenSSH-style clients refuse a key whose file is group/world
+        readable, so a silent failure here means SSH quietly stops
+        accepting the key instead of a clean error at build time."""
         print('Setting up SSH key rights... ', end='', flush=True)
-        subprocess.run(['sudo', 'chmod', '600',
-                        f'{self.mnt_loc}/etc/dropbear/authorized_keys'], check=False)
-        subprocess.run(['sudo', 'chmod', '600',
-                        f'{self.mnt_loc}/home/root/.ssh/authorized_keys'], check=False)
+        for target in (f'{self.mnt_loc}/etc/dropbear/authorized_keys',
+                       f'{self.mnt_loc}/home/root/.ssh/authorized_keys'):
+            result = subprocess.run(['sudo', 'chmod', '600', target], check=False)
+            if result.returncode != 0:
+                raise RuntimeError(f'chmod 600 failed on {target} '
+                                    f'(exit {result.returncode}).')
         print('set to 600 ✅')
 
-    def enable_dropbear(self):
-        """Enable dropbear."""
-        print('Enabling dropbear... ', end='', flush=True)
-        # change to mounted folder
-        os.chdir(f'{self.mnt_loc}/etc/rc5.d')
-        # create symbolic link
-        subprocess.call(['sudo', 'ln', '-s', '../init.d/dropbear',
-                         'S98dropbear'])
-        # return to temporary folder
+    def enable_dropbear(self, cwd):
+        """Install SSH as its own init script instead of linking the
+        factory /etc/init.d/dropbear.
+
+        A plain rc5.d/S98dropbear link to the factory script does not
+        last: the native bt_daemon calls that same script with 'stop' a
+        few minutes after boot whenever conf.xml has no
+        <abil_ssh>1</abil_ssh> (fquinto/bticinoClasse300x issue #66, #52),
+        which is the default and is rewritten by MyHOME Suite anyway. The
+        factory script also ships with no persistent host key, so even
+        the brief window before it is stopped fails the key exchange with
+        a fresh OpenSSH client.
+
+        patches/ssh/c300x-ssh (credited in the file header; taken from the
+        project's own open PR #77 for this issue) runs a second, independent
+        dropbear with its own pidfile, generates ECDSA + RSA host keys once
+        into the persistent partition so the fingerprint is stable across
+        reboots, and restarts itself within 10 s if nothing listens on port
+        22 - so bt_daemon stopping the factory instance (or any other
+        unrelated reboot of it) never takes real SSH access down with it.
+
+        Every step here raises instead of swallowing a failure: this is
+        exactly the part that silently left previous builds with no SSH
+        at all while still printing 'enabled'.
+        """
+        print('Enabling SSH (c300x-ssh, not the factory dropbear)... ',
+              end='', flush=True)
+        script_src = f'{cwd}/patches/ssh/c300x-ssh'
+        if not os.path.isfile(script_src):
+            raise RuntimeError(f'Missing {script_src}: cannot install the '
+                                'SSH init script.')
+        script_dest = f'{self.mnt_loc}/etc/init.d/c300x-ssh'
+        result = subprocess.run(['sudo', 'install', '-o', '0', '-g', '0',
+                                 '-m', '755', script_src, script_dest],
+                                 check=False)
+        if result.returncode != 0 or not os.path.isfile(script_dest):
+            raise RuntimeError(f'Failed to install {script_dest}: SSH '
+                                'will not start at boot.')
+        if getattr(self, 'ssh_key_installed', False):
+            # Keys-only once we verified a real authorized_keys is on the
+            # device (set_ssh_key): refuse password logins entirely.
+            result = subprocess.run(
+                ['sudo', 'sed', '-i',
+                 's/^\\textra=""$/\\textra="-s"/', script_dest], check=False)
+            check = subprocess.run(['sudo', 'grep', '-q', 'extra="-s"',
+                                    script_dest], check=False)
+            if result.returncode != 0 or check.returncode != 0:
+                raise RuntimeError(f'Could not enforce keys-only login in '
+                                    f'{script_dest} even though a verified '
+                                    'key is installed.')
+        rc5_dir = f'{self.mnt_loc}/etc/rc5.d'
+        factory_symlink = f'{rc5_dir}/S98dropbear'
+        c300x_symlink = f'{rc5_dir}/S99c300x-ssh'
+        # Remove any factory dropbear autostart: bt_daemon's 'stop' targets
+        # exactly that instance, so leaving it enabled just gives it
+        # something to kill a few minutes in.
+        subprocess.run(['sudo', 'rm', '-f', factory_symlink], check=False)
+        if os.path.islink(factory_symlink) or os.path.exists(factory_symlink):
+            raise RuntimeError(f'{factory_symlink} is still present: the '
+                                'factory dropbear would race with c300x-ssh.')
+        os.chdir(rc5_dir)
+        if not os.path.islink(c300x_symlink):
+            result = subprocess.run(['sudo', 'ln', '-sfn', '../init.d/c300x-ssh',
+                                     'S99c300x-ssh'], check=False)
+            if result.returncode != 0:
+                os.chdir(self.workingdir)
+                raise RuntimeError('Failed to create the S99c300x-ssh '
+                                    f'symlink in {rc5_dir}.')
+        if not os.path.islink(c300x_symlink):
+            os.chdir(self.workingdir)
+            raise RuntimeError(f'{c300x_symlink} still missing after ln -s.')
         os.chdir(self.workingdir)
         print('enabled ✅')
+
+    def harden_dropbear_login(self):
+        """Make dropbear's own startup safer once a real key is installed.
+
+        Stock /etc/default/dropbear on this firmware ships
+        DROPBEAR_EXTRA_ARGS="-B" (dropbear's blank-password flag): any
+        account with an empty password hash can log in with no password at
+        all. Combined with the root password this script sets, SSH was
+        reachable by password guessing, not just by the key we install.
+        Once the key is verified on the device (see set_ssh_key), drop the
+        blank-password flag and require key-based auth only (-s), so a
+        leaked or brute-forced root password no longer grants SSH access.
+        If no key was actually installed, leave password auth alone: the
+        password is then the only way in, and disabling it would brick
+        remote access entirely.
+        """
+        if not getattr(self, 'ssh_key_installed', False):
+            print('Hardening dropbear login... skipped (no verified SSH '
+                  'key, keeping password login available) ⚠️')
+            return
+        print('Hardening dropbear login... ', end='', flush=True)
+        default_file = f'{self.mnt_loc}/etc/default/dropbear'
+        result = subprocess.run(['sudo', 'cat', default_file],
+                                 capture_output=True, text=True, check=False)
+        if result.returncode != 0:
+            raise RuntimeError(f'Cannot read {default_file} to harden '
+                                'dropbear login.')
+        lines = result.stdout.splitlines()
+        new_lines = []
+        found_extra_args = False
+        for line in lines:
+            if line.strip().startswith('DROPBEAR_EXTRA_ARGS='):
+                found_extra_args = True
+                new_lines.append('DROPBEAR_EXTRA_ARGS="-s"')
+            else:
+                new_lines.append(line)
+        if not found_extra_args:
+            new_lines.append('DROPBEAR_EXTRA_ARGS="-s"')
+        new_content = '\n'.join(new_lines) + '\n'
+        write_result = subprocess.run(
+            ['sudo', 'tee', default_file], input=new_content,
+            capture_output=True, text=True, check=False)
+        if write_result.returncode != 0:
+            raise RuntimeError(f'Failed to write hardened {default_file}.')
+        verify = subprocess.run(['sudo', 'cat', default_file],
+                                 capture_output=True, text=True, check=False)
+        if '-B' in verify.stdout or '-s' not in verify.stdout:
+            raise RuntimeError(f'{default_file} does not look hardened '
+                                'after the write: refusing to continue.')
+        print('blank-password login removed, key-only auth enforced ✅')
 
     def save_version(self, cwd, version):
         """Save version."""
@@ -1042,13 +1222,25 @@ class PrepareFirmware():
             print(f'firmware new ziped on {zip_file} ✅')
 
     def move_ssh_key_file_firmware(self, cwd):
-        """Move SSH key file."""
+        """Move SSH key file and the built firmware out of the temp
+        folder. The key files are best-effort (bticinokey may not exist,
+        e.g. public-key-only builds), but the firmware itself is not: the
+        temp folder is deleted right after this call, so if the final
+        .fwz fails to move here it is gone for good and the build must
+        not report success."""
         print('Moving SSH key file... ', end='', flush=True)
         output = self.fileout
-        fles = ['bticinokey.pub', 'bticinokey', output]
-        for f in fles:
-            subprocess.run(['sudo', 'mv',
-                            f'{self.workingdir}/{f}', f'{cwd}/{f}'], check=False)
+        for f in ('bticinokey.pub', 'bticinokey'):
+            src = f'{self.workingdir}/{f}'
+            if os.path.isfile(src):
+                subprocess.run(['sudo', 'mv', src, f'{cwd}/{f}'], check=False)
+        result = subprocess.run(['sudo', 'mv', f'{self.workingdir}/{output}',
+                                 f'{cwd}/{output}'], check=False)
+        if result.returncode != 0 or not os.path.isfile(f'{cwd}/{output}'):
+            raise RuntimeError(
+                f'Failed to move the built firmware {output} out of '
+                f'{self.workingdir} into {cwd}: the temporary folder is '
+                'about to be deleted and the firmware would be lost.')
         print('files moved ✅')
 
     def delete_temp_folder(self):

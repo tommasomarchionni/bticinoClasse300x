@@ -27,3 +27,7 @@ Thumbs.db
 
 # internal execution workspace (ledger/scratch — never public)
 .internal/
+
+# runtime log written by legacy/main.py at the repository root on every
+# build run (timestamps of local builds, not source)
+prepare_firmware.log

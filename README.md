@@ -1,5 +1,9 @@
 # BTicino Classe 300X — rooted firmware for Home Assistant
 
+> **This is a fork.** See [WHY_THIS_FORK.md](WHY_THIS_FORK.md) for the SSH
+> fix it adds on top of
+> [fquinto/bticinoClasse300x](https://github.com/fquinto/bticinoClasse300x).
+
 Run your BTicino Classe 300X video door entry unit with
 [Home Assistant](https://www.home-assistant.io/) — get the doorbell, see and
 hear the caller, and open the door from your own home network, without
